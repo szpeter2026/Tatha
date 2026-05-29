@@ -203,18 +203,64 @@ def dispatch(intent: str, request: AskRequest, slots: dict[str, Any] | None = No
         return {"message": "简历上传与解析服务开发中", "status": "pending", "hint": "V0 将接入 MarkItDown + 解析", "slots": slots}
     if intent == "poetry":
         if text:
-            prompt = text
-            if _poetry_is_recommendation_query(text):
-                theme = random.choice(POETRY_RECOMMEND_THEMES)
-                prompt = f"请推荐一句古诗，主题倾向：{theme}。推荐后请以诗词解析格式返回该诗的标题、作者、朝代、正文与主题。"
             try:
-                extracted = _document_analysis("poetry", prompt)
-                if extracted is not None:
-                    return {"message": "已解析诗词相关信息", "status": "ok", "extracted": extracted, "slots": slots}
-                return {"message": "诗词解析未返回结果", "status": "pending", "hint": "请检查 .env 中 API Key 与 TATHA_DOCUMENT_ANALYSIS_BACKEND，或稍后重试", "slots": slots}
+                # 直接导入 chroma_poetry（独立模块，不依赖 llama_index）
+                from tatha.retrieval.chroma_poetry import search_poems
+
+                # 确定检索关键词
+                search_query = text
+                if _poetry_is_recommendation_query(text):
+                    theme = random.choice(POETRY_RECOMMEND_THEMES)
+                    search_query = theme
+
+                # RAG 检索
+                poems = search_poems(search_query, n_results=3)
+                if poems:
+                    # 用检索结果构建上下文，交给 LLM 生成推荐
+                    context = "\n\n".join(
+                        f"【{p['dynasty']}】{p['title']} — {p['author']}\n{p['content']}"
+                        for p in poems
+                    )
+                    prompt = (
+                        f"从以下诗词中挑选最合适的一首推荐给用户。用户查询：{text}\n\n"
+                        f"候选诗词：\n{context}\n\n"
+                        f"请以 JSON 格式返回：title（标题）、author（作者）、dynasty（朝代）、"
+                        f"content（选其中最有代表性的两句）、theme（主题如思乡/送别/励志等）。只输出 JSON。"
+                    )
+                    try:
+                        resp = llm_completion(
+                            messages=[
+                                {"role": "system", "content": "你是诗词推荐助手，只输出 JSON。"},
+                                {"role": "user", "content": prompt},
+                            ],
+                        )
+                        resp_text = (resp.choices[0].message.content or "").strip()
+                        # 清理 markdown 包裹
+                        if "```" in resp_text:
+                            m = re.search(r"```(?:json)?\s*([\s\S]*?)```", resp_text)
+                            if m:
+                                resp_text = m.group(1).strip()
+                        extracted = json.loads(resp_text)
+                        return {"message": "已为您推荐诗词", "status": "ok", "extracted": extracted, "slots": slots}
+                    except Exception:
+                        # LLM 失败则直接返回检索结果
+                        best = poems[0]
+                        return {
+                            "message": "已为您检索诗词",
+                            "status": "ok",
+                            "extracted": {
+                                "title": best["title"],
+                                "author": best["author"],
+                                "dynasty": best["dynasty"],
+                                "content": best["content"][:100],
+                                "theme": search_query,
+                            },
+                            "slots": slots,
+                        }
+                return {"message": "未找到匹配的诗词", "status": "pending", "hint": "请尝试其他主题词", "slots": slots}
             except Exception as e:
-                return {"message": "诗词解析失败", "status": "error", "error": str(e), "slots": slots}
-        return {"message": "诗人/诗词推荐开发中", "status": "pending", "hint": "将接入 poetry-knowledge-base RAG", "slots": slots}
+                return {"message": "诗词检索失败", "status": "error", "error": str(e), "slots": slots}
+        return {"message": "诗人/诗词推荐已就绪", "status": "pending", "hint": "请描述您想找的诗词主题，如「推荐一句思乡的诗」", "slots": slots}
     if intent == "credit":
         # 仅当消息像「信用报告/文档片段」时才调用解析；短句查询（如「查一下征信」）视为无正文
         if _credit_has_document_body(text):
