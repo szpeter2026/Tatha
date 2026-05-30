@@ -30,12 +30,6 @@ from .schemas import (
     AuthLoginRequest,
     AuthRegisterRequest,
     DocumentConvertResponse,
-    IntentParseRequest,
-    IntentParseResponse,
-    DeviceCommandRequest,
-    DeviceCommandResponse,
-    SceneTriggerRequest,
-    SceneTriggerResponse,
     JobMatchRequest,
     JobMatchResponse,
     RagQueryRequest,
@@ -240,146 +234,11 @@ def rag_query(request: RagQueryRequest, auth: AuthContext = Depends(get_auth)):
         )
 
 
-# ============ IoT 设备控制 ============
-
-
-@app.post("/api/v1/intent-parse", response_model=IntentParseResponse)
-def intent_parse(body: IntentParseRequest):
-    """
-    自然语言意图解析：识别设备控制命令或场景触发。
-
-    返回解析结果（包含 MQTT 原始命令），可通过 POST /api/v1/device/command 或 /api/v1/scene/trigger 执行。
-    无需鉴权（设备控制可由中央大脑统一鉴权）。
-    """
-    from tatha.iot.device_control import parse_device_command, detect_scene, SCENE_PRESETS
-
-    message = (body.message or "").strip()
-    if not message:
-        return IntentParseResponse(
-            intent="unknown",
-            confidence=0.0,
-            message="请输入自然语言指令",
-        )
-
-    # 优先检测场景
-    scene_id = detect_scene(message)
-    if scene_id:
-        preset = SCENE_PRESETS.get(scene_id, {})
-        return IntentParseResponse(
-            intent="scene_trigger",
-            scene_id=scene_id,
-            scene_name=preset.get("name"),
-            confidence=0.95,
-            message=f"已识别场景「{preset.get('name', scene_id)}」",
-            parsed_command={"scene_id": scene_id, "actions": preset.get("actions", [])},
-        )
-
-    # 解析设备控制命令
-    command = parse_device_command(message)
-    if command:
-        return IntentParseResponse(
-            intent="device_control",
-            parsed_command=command,
-            confidence=0.85,
-            message=f"已解析设备控制命令：{message}",
-            raw_command=command,
-        )
-
-    return IntentParseResponse(
-        intent="unknown",
-        confidence=0.3,
-        message="无法解析指令，请尝试「开灯」「关灯」「打开早安模式」等",
-    )
-
-
-@app.post("/api/v1/device/command", response_model=DeviceCommandResponse)
-def device_command(body: DeviceCommandRequest):
-    """
-    直接下发设备控制命令到 YeDall MQTT Broker。
-
-    需确保 MQTT Broker 可达（YeDall EMQX 默认 localhost:1883）。
-    """
-    from tatha.iot.device_control import execute_command
-
-    command = {"action": body.action}
-    if body.value is not None:
-        command["value"] = body.value
-    if body.device_type:
-        command["device_type"] = body.device_type
-    command["original"] = f"{body.action}" + (f" {body.value}" if body.value else "")
-
-    result = execute_command(body.device_id, command)
-    return DeviceCommandResponse(
-        status=result.get("status", "ok"),
-        device_id=body.device_id,
-        command=command,
-        message=result.get("message", "命令已发送"),
-    )
-
-
-@app.post("/api/v1/scene/trigger", response_model=SceneTriggerResponse)
-def scene_trigger(body: SceneTriggerRequest):
-    """
-    触发预设场景（批量设备控制）。
-
-    场景执行需要设备 ID 列表，当前版本返回动作计划，
-    实际执行需 YeDall 平台支持场景联动或通过 MQTT 批量发布。
-    """
-    from tatha.iot.device_control import get_scene_actions, SCENE_PRESETS
-
-    preset = SCENE_PRESETS.get(body.scene_id)
-    if not preset:
-        return SceneTriggerResponse(
-            status="error",
-            scene_id=body.scene_id,
-            scene_name="",
-            actions=[],
-            message=f"未知场景: {body.scene_id}",
-        )
-
-    actions = get_scene_actions(body.scene_id)
-    device_ids = body.devices or ["batch"]
-    result_actions = []
-    for d in device_ids:
-        for a in actions:
-            result_actions.append({
-                "action": a.get("action", ""),
-                "device_id": d,
-                "status": "pending",
-            })
-    
-    return SceneTriggerResponse(
-        status="ok",
-        scene_id=body.scene_id,
-        scene_name=preset.get("name", ""),
-        actions=result_actions,
-        message=f"场景「{preset.get('name')}」已触发",
-    )
-
-
-@app.get("/api/v1/mqtt/status")
-def mqtt_status():
-    """查询 MQTT 连接状态。"""
-    from tatha.iot.mqtt_client import get_mqtt_client, connect
-    import paho.mqtt.client as mqtt
-
-    client = get_mqtt_client()
-    try:
-        if client.is_connected():
-            return {"status": "connected", "broker": client._host}
-        else:
-            if connect():
-                return {"status": "reconnected", "broker": client._host}
-            return {"status": "disconnected", "message": "MQTT 未连接，请检查 Broker"}
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
-
-
-@app.post("/api/v1/mqtt/connect")
-def mqtt_connect():
-    """手动连接 MQTT Broker。"""
-    from tatha.iot.mqtt_client import connect
-
-    if connect():
-        return {"status": "ok", "message": "MQTT 连接成功"}
-    return {"status": "error", "message": "MQTT 连接失败，请检查 Broker 配置"}
+# ============ IoT 设备控制（MVP 暂不启用）============
+# 以下路由依赖 src/tatha/iot/ 模块（尚未实现），MVP 阶段注释掉
+#
+# @app.post("/api/v1/intent-parse", ...)
+# @app.post("/api/v1/device/command", ...)
+# @app.post("/api/v1/scene/trigger", ...)
+# @app.get("/api/v1/mqtt/status")
+# @app.post("/api/v1/mqtt/connect")
