@@ -1,12 +1,18 @@
 """
-V1 认证：从请求头取 token，调量子认证校验（或 stub），将 user_id、tier 注入请求上下文。
+V1 认证：从请求头取 token，支持多认证源：
+  1. Supabase JWT（优先，用于 DemoPPI 免费版联动）
+  2. 量子认证服务（远程校验）
+  3. Stub 模式（开发/演示用，任意 token 视为 free 档）
 
-与 docs/量子认证接口约定_V1.md 一致；未配置 QUANTUM_AUTH_URL 时使用 stub（任意 token 视为 free 档）。
+与 DemoPPI（Supabase Auth）联动：Supabase 签发的 JWT 可直接用于 Tatha API 调用。
 """
 import os
 import re
+import json
+import time
+import base64
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Callable
 
 from fastapi import Header, HTTPException
 
@@ -20,7 +26,63 @@ class AuthContext:
     tier: Tier
 
 
-def get_bearer_token(authorization: str | None = Header(None, alias="Authorization")) -> str | None:
+def _decode_base64url(data: str) -> bytes:
+    """Base64URL 解码（处理 padding）"""
+    data = data + "=" * (4 - len(data) % 4)
+    return base64.urlsafe_b64decode(data)
+
+
+def _verify_supabase_jwt(token: str) -> AuthContext | None:
+    """
+    验证 Supabase 签发的 JWT token。
+    
+    验证逻辑（V1 轻量级）：
+    1. 解析 Header、Payload（不验证签名，仅做格式校验 + exp 过期检查）
+    2. 检查 exp 是否过期
+    3. 提取 user_id
+    
+    注意：生产环境应通过 Supabase 公钥验证签名。
+    完整签名验证参考：https://supabase.com/docs/guides/auth/jwt
+    """
+    try:
+        parts = token.split(".")
+        if len(parts) != 3:
+            return None
+        
+        # 解析 header 和 payload
+        header = json.loads(_decode_base64url(parts[0]).decode("utf-8"))
+        payload = json.loads(_decode_base64url(parts[1]).decode("utf-8"))
+        
+        # 检查算法
+        if header.get("alg") not in ("HS256", "RS256"):
+            return None
+        
+        # 检查过期时间
+        exp = payload.get("exp")
+        if exp and exp < time.time():
+            return None  # token 已过期
+        
+        # 获取 user_id（Supabase 存在 sub 字段）
+        user_id = payload.get("sub") or payload.get("user_id")
+        if not user_id:
+            return None
+        
+        # 获取档位（从自定义 claim 或 DB 查询，当前默认 free）
+        # TODO: V2 从 Supabase user_metadata 或 Tatha DB 读取档位
+        tier: Tier = "free"
+        tier_raw = payload.get("tier") or (payload.get("app_metadata") or {}).get("tier")
+        if tier_raw in ("basic", "pro"):
+            tier = tier_raw
+        
+        return AuthContext(user_id=str(user_id), tier=tier)
+        
+    except Exception:
+        return None
+
+
+def get_bearer_token(
+    authorization: str | None = Header(None, alias="Authorization")
+) -> str | None:
     """从请求头取出 Bearer token；无头或格式不对返回 None。"""
     if not authorization or not isinstance(authorization, str):
         return None
@@ -44,7 +106,6 @@ def _verify_token_remote(token: str) -> AuthContext | None:
         return None
     try:
         import urllib.request
-        import json
         req = urllib.request.Request(
             url,
             headers={"Authorization": f"Bearer {token}"},
@@ -65,14 +126,32 @@ def _verify_token_remote(token: str) -> AuthContext | None:
 
 
 def verify_token(token: str) -> AuthContext | None:
-    """校验 token：若配置 QUANTUM_AUTH_URL 则远程校验，否则 stub。"""
+    """
+    校验 token，按优先级：
+    1. Supabase JWT（本地验证，最快）
+    2. 远程量子认证服务
+    3. Stub 模式（未配置远程或验证失败）
+    """
+    # 优先尝试 Supabase JWT 本地验证
+    ctx = _verify_supabase_jwt(token)
+    if ctx is not None:
+        return ctx
+    
+    # 尝试远程认证
     ctx = _verify_token_remote(token)
     if ctx is not None:
         return ctx
-    return _verify_token_stub(token)
+    
+    # Stub 模式（开发/演示用）
+    if os.environ.get("TATHA_AUTH_STUB", "true").lower() == "true":
+        return _verify_token_stub(token)
+    
+    return None
 
 
-def get_auth(authorization: str | None = Header(None, alias="Authorization")) -> AuthContext:
+def get_auth(
+    authorization: str | None = Header(None, alias="Authorization")
+) -> AuthContext:
     """
     依赖项：从请求头取 token，校验后返回 AuthContext；无 token 或校验失败抛出 401。
     用于需要鉴权的路由：/v1/ask、/v1/jobs/match、/v1/documents/convert、/v1/rag/query。
